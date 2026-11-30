@@ -1,0 +1,12 @@
+"""Test setup: dummy settings so app.py imports without real Azure keys.
+Every Azure call is replaced with a fake in the tests, so CI never touches Azure."""
+import os
+import sys
+
+os.environ.setdefault("AZURE_SPEECH_KEY", "test-key")
+os.environ.setdefault("AZURE_SPEECH_REGION", "southcentralus")
+os.environ.setdefault("AZURE_LANGUAGE_KEY", "test-key")
+os.environ.setdefault("AZURE_LANGUAGE_ENDPOINT", "https://example.cognitiveservices.azure.com/")
+os.environ["APPLICATIONINSIGHTS_CONNECTION_STRING"] = ""  # empty = telemetry off; load_dotenv will not override it
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
