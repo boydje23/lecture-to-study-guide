@@ -17,6 +17,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 import wave
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -24,6 +25,8 @@ from xml.sax.saxutils import escape
 
 import azure.cognitiveservices.speech as speechsdk
 import requests
+from azure.cosmos import CosmosClient
+from azure.cosmos.exceptions import CosmosHttpResponseError, CosmosResourceNotFoundError
 from flask import Flask, jsonify, request, send_from_directory
 from opentelemetry import metrics, trace
 from opentelemetry.trace import Status, StatusCode
@@ -43,6 +46,14 @@ RECAP_TOP_TERMS = 5
 LANGUAGE = "en-US"
 ALLOWED_EXT = {".wav", ".mp3", ".webm", ".ogg", ".m4a", ".aac", ".aiff", ".aif"}
 TICKS_PER_SECOND = 10_000_000  # Speech SDK offsets are in 100-ns ticks
+
+# Track 1: per-user study history in Cosmos DB (free tier). Without
+# COSMOS_ENDPOINT the app keeps history in memory, for localhost and tests.
+COSMOS_ENDPOINT = os.environ.get("COSMOS_ENDPOINT", "")
+COSMOS_KEY = os.environ.get("COSMOS_KEY", "")
+COSMOS_DATABASE = os.environ.get("COSMOS_DATABASE", "lecturenotes")
+COSMOS_CONTAINER = os.environ.get("COSMOS_CONTAINER", "studyinfo")  # partition key /userId
+MAX_TITLE_CHARS = 120
 
 # The built React app (frontend/dist) is served from the same origin as the API,
 # so one App Service URL hosts both and the browser needs no CORS.
@@ -64,8 +75,118 @@ M = {
     "stage_stt_ms": meter.create_histogram("stage_stt_ms"),
     "stage_language_ms": meter.create_histogram("stage_language_ms"),
     "stage_tts_ms": meter.create_histogram("stage_tts_ms"),
+    "stage_history_ms": meter.create_histogram("stage_history_ms"),  # Track 1
+    "history_saves": meter.create_counter("history_saves"),          # Track 1, attr outcome
 }
 RECENT_RUNS = deque(maxlen=50)  # backs /telemetry-summary
+
+
+# ---------------------------------------------------------------- Track 1: identity
+
+def current_user():
+    """Who is calling, as {"id", "name"}, or None.
+
+    On App Service with built-in auth on, the platform signs the user in and
+    sets X-MS-CLIENT-PRINCIPAL-* itself, overwriting anything the browser sent.
+    Those headers are only trusted when WEBSITE_AUTH_ENABLED says auth is on;
+    otherwise any client could claim to be anyone. DEV_USER_ID stands in for a
+    signed-in user on localhost and is ignored on App Service.
+    """
+    if os.environ.get("WEBSITE_AUTH_ENABLED", "").lower() == "true":
+        uid = request.headers.get("X-MS-CLIENT-PRINCIPAL-ID")
+        if uid:
+            return {"id": uid, "name": request.headers.get("X-MS-CLIENT-PRINCIPAL-NAME", "")}
+        return None
+    dev = os.environ.get("DEV_USER_ID")
+    if dev and not os.environ.get("WEBSITE_SITE_NAME"):
+        return {"id": dev, "name": f"{dev} (local dev)"}
+    return None
+
+
+# ---------------------------------------------------------------- Track 1: history store
+
+class HistoryError(Exception):
+    pass
+
+
+SUMMARY_FIELDS = ("id", "title", "course", "createdAt", "durationSeconds",
+                  "glossaryCount", "keyTermsPerMinute")
+
+
+class MemoryHistory:
+    """Same interface as CosmosHistory, kept in this process only."""
+    backend = "memory"
+
+    def __init__(self):
+        self.items = {}
+        self.lock = threading.Lock()
+
+    def save(self, item):
+        with self.lock:
+            self.items[(item["userId"], item["id"])] = dict(item)
+
+    def list(self, user_id):
+        with self.lock:
+            mine = [i for (u, _), i in self.items.items() if u == user_id]
+        mine.sort(key=lambda i: i["createdAt"], reverse=True)
+        return [{k: i.get(k) for k in SUMMARY_FIELDS} for i in mine]
+
+    def get(self, user_id, item_id):
+        with self.lock:
+            item = self.items.get((user_id, item_id))
+        return dict(item) if item else None
+
+    def delete(self, user_id, item_id):
+        with self.lock:
+            return self.items.pop((user_id, item_id), None) is not None
+
+
+class CosmosHistory:
+    """Every call is scoped to the caller's partition (/userId), so another
+    user's item is simply not found: no extra ownership check to forget."""
+    backend = "cosmos"
+
+    def __init__(self, endpoint, key, database, container):
+        client = CosmosClient(endpoint, credential=key)
+        self.c = client.get_database_client(database).get_container_client(container)
+
+    def save(self, item):
+        try:
+            self.c.create_item(item)
+        except CosmosHttpResponseError as e:
+            raise HistoryError(f"Cosmos DB save failed: {e.status_code} {e.reason}")
+
+    def list(self, user_id):
+        fields = ", ".join(f"c.{f}" for f in SUMMARY_FIELDS)
+        try:
+            return list(self.c.query_items(
+                f"SELECT {fields} FROM c WHERE c.userId = @u ORDER BY c.createdAt DESC",
+                parameters=[{"name": "@u", "value": user_id}],
+                partition_key=user_id))
+        except CosmosHttpResponseError as e:
+            raise HistoryError(f"Cosmos DB query failed: {e.status_code} {e.reason}")
+
+    def get(self, user_id, item_id):
+        try:
+            return self.c.read_item(item=item_id, partition_key=user_id)
+        except CosmosResourceNotFoundError:
+            return None
+        except CosmosHttpResponseError as e:
+            raise HistoryError(f"Cosmos DB read failed: {e.status_code} {e.reason}")
+
+    def delete(self, user_id, item_id):
+        try:
+            self.c.delete_item(item=item_id, partition_key=user_id)
+            return True
+        except CosmosResourceNotFoundError:
+            return False
+        except CosmosHttpResponseError as e:
+            raise HistoryError(f"Cosmos DB delete failed: {e.status_code} {e.reason}")
+
+
+HISTORY = (CosmosHistory(COSMOS_ENDPOINT, COSMOS_KEY, COSMOS_DATABASE, COSMOS_CONTAINER)
+           if COSMOS_ENDPOINT else MemoryHistory())
+print(f"History store: {HISTORY.backend}")
 
 
 class UnsupportedAudio(Exception):
@@ -404,6 +525,9 @@ def process():
     if voice not in VOICES:
         return jsonify(error=f"Unknown voice. Use one of: {', '.join(sorted(VOICES))}"), 400
     audio_format = os.path.splitext(f.filename)[1].lower().lstrip(".") or "unknown"
+    title = (request.form.get("title") or "").strip()[:MAX_TITLE_CHARS]
+    course = (request.form.get("course") or "").strip()[:MAX_TITLE_CHARS]
+    user = current_user()
     timings = {}
 
     with tracer.start_as_current_span("pipeline.process") as root:
@@ -485,6 +609,55 @@ def process():
         root.set_attribute("key_terms_per_minute", key_terms_per_minute)
         root.set_attribute("stt.confidence", stt["confidence"])
 
+        result = {
+            "segment": {"duration_seconds": stt["duration_seconds"],
+                        "language": stt["language"], "confidence": stt["confidence"]},
+            "title": title,
+            "course": course,
+            "transcript": stt["transcript"],
+            "glossary": lang["glossary_candidates"],
+            "key_phrases": lang["key_phrases"],
+            "entities": lang["entities"],
+            "notes": notes,
+            "quiz": quiz,
+            "study_info_status": "not_implemented",
+            "key_terms_per_minute": key_terms_per_minute,
+            "recap_text": recap_text,
+            "recap_voice": voice,
+            "tts_char_count": len(recap_text),
+            "recap_error": recap_error,
+        }
+
+        # Stage 4 (Track 1) - save to the signed-in user's history. A failure
+        # here still returns the study guide; the UI just says it wasn't saved.
+        history_id, history_error = None, None
+        if user:
+            with tracer.start_as_current_span("stage.save_history") as span:
+                t0 = time.perf_counter()
+                history_id = str(uuid.uuid4())
+                # The recap MP3 is not stored: it can be regenerated from
+                # recap_text and would add hundreds of KB per item.
+                item = {**result, "id": history_id, "userId": user["id"],
+                        "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        "durationSeconds": stt["duration_seconds"],
+                        "glossaryCount": len(lang["glossary_candidates"]),
+                        "keyTermsPerMinute": key_terms_per_minute}
+                try:
+                    HISTORY.save(item)
+                    outcome = "saved"
+                except HistoryError as e:
+                    history_id, history_error, outcome = None, str(e), "error"
+                    span.set_status(Status(StatusCode.ERROR, history_error))
+                    span.record_exception(e)
+                timings["history"] = round((time.perf_counter() - t0) * 1000)
+                span.set_attribute("history.backend", HISTORY.backend)
+                span.set_attribute("history.outcome", outcome)
+                span.set_attribute("history.item_bytes", len(json.dumps(item)))
+                span.set_attribute("duration_ms", timings["history"])
+                M["stage_history_ms"].record(timings["history"], {"backend": HISTORY.backend})
+                M["history_saves"].add(1, {"backend": HISTORY.backend, "outcome": outcome})
+        root.set_attribute("history.saved", history_id is not None)
+
         RECENT_RUNS.append({
             "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "audio_format": audio_format,
@@ -494,24 +667,67 @@ def process():
             "stage_ms": dict(timings),
         })
 
-    return jsonify({
-        "segment": {"duration_seconds": stt["duration_seconds"],
-                    "language": stt["language"], "confidence": stt["confidence"]},
-        "transcript": stt["transcript"],
-        "glossary": lang["glossary_candidates"],
-        "key_phrases": lang["key_phrases"],
-        "entities": lang["entities"],
-        "notes": notes,
-        "quiz": quiz,
-        "study_info_status": "not_implemented",
-        "key_terms_per_minute": key_terms_per_minute,
-        "recap_text": recap_text,
-        "recap_voice": voice,
-        "tts_char_count": len(recap_text),
-        "recap_audio": recap_audio,
-        "recap_error": recap_error,
-        "stage_ms": timings,
-    })
+    return jsonify({**result, "recap_audio": recap_audio, "stage_ms": timings,
+                    "history_id": history_id, "history_error": history_error})
+
+
+# ---------------------------------------------------------------- Track 1: endpoints
+
+def require_user():
+    user = current_user()
+    if not user:
+        return None, (jsonify(error="Sign in to see your history."), 401)
+    return user, None
+
+
+@app.get("/me")
+def me():
+    user = current_user()
+    # /.auth/login only exists on App Service with built-in auth switched on
+    auth_enabled = os.environ.get("WEBSITE_AUTH_ENABLED", "").lower() == "true"
+    return jsonify(signed_in=bool(user), user_id=user and user["id"],
+                   name=user and user["name"], history_backend=HISTORY.backend,
+                   login_url="/.auth/login/aad?post_login_redirect_uri=/" if auth_enabled else None)
+
+
+@app.get("/history")
+def history_list():
+    user, err = require_user()
+    if err:
+        return err
+    try:
+        return jsonify(items=HISTORY.list(user["id"]))
+    except HistoryError as e:
+        return jsonify(error="Could not load history.", detail=str(e)), 502
+
+
+@app.get("/history/<item_id>")
+def history_get(item_id):
+    user, err = require_user()
+    if err:
+        return err
+    try:
+        item = HISTORY.get(user["id"], item_id)
+    except HistoryError as e:
+        return jsonify(error="Could not load this study guide.", detail=str(e)), 502
+    if not item:  # also what another user's item looks like
+        return jsonify(error="Not found."), 404
+    # Drop Cosmos system fields (_rid, _etag, _ts...) and the owner id
+    return jsonify({k: v for k, v in item.items() if not k.startswith("_") and k != "userId"})
+
+
+@app.delete("/history/<item_id>")
+def history_delete(item_id):
+    user, err = require_user()
+    if err:
+        return err
+    try:
+        deleted = HISTORY.delete(user["id"], item_id)
+    except HistoryError as e:
+        return jsonify(error="Could not delete this study guide.", detail=str(e)), 502
+    if not deleted:
+        return jsonify(error="Not found."), 404
+    return "", 204
 
 
 @app.get("/telemetry-summary")
@@ -524,6 +740,9 @@ def telemetry_summary():
     avg = lambda k: round(sum(r[k] for r in runs) / len(runs), 3)
     stage_avg = {s: round(sum(r["stage_ms"][s] for r in runs) / len(runs))
                  for s in ("stt", "language", "tts")}
+    saved = [r["stage_ms"]["history"] for r in runs if "history" in r["stage_ms"]]
+    if saved:
+        stage_avg["history"] = round(sum(saved) / len(saved))
     return jsonify(runs=len(runs),
                    avg_key_terms_per_minute=avg("key_terms_per_minute"),
                    avg_stt_confidence=avg("stt_confidence"),

@@ -5,3 +5,4 @@ azure-cognitiveservices-speech
 gunicorn
 imageio-ffmpeg
 azure-monitor-opentelemetry
+azure-cosmos

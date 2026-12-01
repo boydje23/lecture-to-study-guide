@@ -32,6 +32,10 @@ export default function App() {
   const [elapsed, setElapsed] = useState(0);
   const [error, setError] = useState(null);
   const [result, setResult] = useState(null);
+  const [me, setMe] = useState(null); // { signed_in, name, ... } from /me
+  const [history, setHistory] = useState(null); // list of summaries, null = not loaded
+  const [historyError, setHistoryError] = useState(null);
+  const [openId, setOpenId] = useState(null); // history item shown in Results
 
   const recorderRef = useRef(null);
   const chunksRef = useRef([]);
@@ -52,10 +56,62 @@ export default function App() {
     return () => clearInterval(t);
   }, [loading]);
 
+  // Who is signed in (App Service built-in auth), then their history
+  useEffect(() => {
+    fetch("/me")
+      .then((r) => r.json())
+      .then((m) => {
+        setMe(m);
+        if (m.signed_in) loadHistory();
+      })
+      .catch(() => setMe({ signed_in: false }));
+  }, []);
+
+  async function loadHistory() {
+    setHistoryError(null);
+    try {
+      const res = await fetch("/history");
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || data.error);
+      setHistory(data.items);
+    } catch (e) {
+      setHistoryError(e.message);
+    }
+  }
+
+  async function openHistory(id) {
+    setError(null);
+    try {
+      const res = await fetch(`/history/${encodeURIComponent(id)}`);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || data.error);
+      setResult(data);
+      setOpenId(id);
+      window.scrollTo({ top: document.getElementById("results")?.offsetTop ?? 0, behavior: "smooth" });
+    } catch (e) {
+      setError({ error: "Could not open this study guide.", detail: e.message });
+    }
+  }
+
+  async function deleteHistory(id, label) {
+    if (!window.confirm(`Delete "${label}" from your history? This cannot be undone.`)) return;
+    const res = await fetch(`/history/${encodeURIComponent(id)}`, { method: "DELETE" });
+    if (res.ok || res.status === 404) {
+      setHistory((h) => h.filter((i) => i.id !== id));
+      if (openId === id) {
+        setResult(null);
+        setOpenId(null);
+      }
+    } else {
+      setHistoryError(`Delete failed (${res.status}).`);
+    }
+  }
+
   function setAudioSource(blob, name) {
     if (audio?.url) URL.revokeObjectURL(audio.url);
     setAudio({ blob, name, url: URL.createObjectURL(blob) });
     setResult(null);
+    setOpenId(null);
     setError(null);
   }
 
@@ -97,6 +153,7 @@ export default function App() {
     setLoading(true);
     setError(null);
     setResult(null);
+    setOpenId(null);
     const form = new FormData();
     form.append("audio", audio.blob, audio.name);
     form.append("voice", voice);
@@ -106,7 +163,11 @@ export default function App() {
       const res = await fetch("/process", { method: "POST", body: form });
       const data = await res.json().catch(() => ({ error: `Server returned ${res.status}` }));
       if (!res.ok) setError({ status: res.status, ...data });
-      else setResult(data);
+      else {
+        setResult(data);
+        setOpenId(data.history_id);
+        if (data.history_id) loadHistory();
+      }
     } catch (e) {
       setError({ error: "Could not reach the server.", detail: e.message });
     } finally {
@@ -124,9 +185,22 @@ export default function App() {
   return (
     <div className="page">
       <header>
-        <h1>Lecture to Study Guide</h1>
+        <div className="topbar">
+          <h1>Lecture to Study Guide</h1>
+          <UserBadge me={me} />
+        </div>
         <p className="sub">Record or upload a lecture segment. Get notes, a glossary and a quiz.</p>
       </header>
+
+      {me?.signed_in && (
+        <HistoryPanel
+          items={history}
+          error={historyError}
+          openId={openId}
+          onOpen={openHistory}
+          onDelete={deleteHistory}
+        />
+      )}
 
       <section className="card">
         <h2>1. Add a lecture segment</h2>
@@ -176,8 +250,62 @@ export default function App() {
         </section>
       )}
 
-      {result && <Results r={result} onJump={jumpTo} />}
+      {result && <Results key={openId || "new"} r={result} onJump={jumpTo} />}
     </div>
+  );
+}
+
+function UserBadge({ me }) {
+  if (!me) return null;
+  if (!me.signed_in) {
+    if (me.login_url) return <a className="btn secondary" href={me.login_url}>Sign in</a>;
+    return (
+      <span className="muted user" title="Sign-in uses App Service built-in auth, which only exists on Azure">
+        Not signed in · locally, start with DEV_USER_ID=yourname
+      </span>
+    );
+  }
+  return (
+    <div className="user">
+      <span className="muted">Signed in as</span> <strong>{me.name || "student"}</strong>
+      {/* Built-in auth's own sign-out page; on localhost there is nothing to sign out of */}
+      {!String(me.name).endsWith("(local dev)") && (
+        <a className="link" href="/.auth/logout?post_logout_redirect_uri=/">Sign out</a>
+      )}
+    </div>
+  );
+}
+
+function HistoryPanel({ items, error, openId, onOpen, onDelete }) {
+  return (
+    <section className="card">
+      <h2>Your study guides</h2>
+      {error && <p className="history-error">{error}</p>}
+      {items == null && !error && <p className="muted">Loading…</p>}
+      {items?.length === 0 && <p className="muted">Nothing saved yet. Submit a lecture segment to start.</p>}
+      {items?.length > 0 && (
+        <ul className="history">
+          {items.map((i) => {
+            const label = i.title || "Untitled segment";
+            return (
+              <li key={i.id} className={i.id === openId ? "open" : ""}>
+                <button className="link history-open" onClick={() => onOpen(i.id)}>
+                  <strong>{label}</strong>
+                  {i.course && <span className="muted"> · {i.course}</span>}
+                </button>
+                <span className="muted history-meta">
+                  {new Date(i.createdAt).toLocaleString()} · {formatTime(i.durationSeconds)} ·{" "}
+                  {i.glossaryCount} terms
+                </span>
+                <button className="link danger-link" onClick={() => onDelete(i.id, label)} title="Delete">
+                  Delete
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </section>
   );
 }
 
@@ -186,21 +314,39 @@ function Results({ r, onJump }) {
   const seg = r.segment;
 
   return (
-    <>
+    <div id="results">
+      {(r.title || r.course || r.createdAt) && (
+        <section className="card">
+          <h2>{r.title || "Untitled segment"}</h2>
+          <p className="muted">
+            {[r.course, r.createdAt && `Saved ${new Date(r.createdAt).toLocaleString()}`].filter(Boolean).join(" · ")}
+          </p>
+        </section>
+      )}
+      {r.history_error && (
+        <section className="card error">
+          <strong>Not saved to your history.</strong>
+          <p>{r.history_error}</p>
+        </section>
+      )}
       <section className="card stats">
         <Stat label="Duration" value={formatTime(seg.duration_seconds)} />
         <Stat label="STT confidence" value={`${Math.round(seg.confidence * 100)}%`} />
         <Stat label="Key terms / min" value={r.key_terms_per_minute} />
-        <Stat
-          label="Time per stage"
-          value={Object.entries(r.stage_ms || {}).map(([k, v]) => `${k} ${(v / 1000).toFixed(1)}s`).join(" · ")}
-        />
+        {r.stage_ms && (
+          <Stat
+            label="Time per stage"
+            value={Object.entries(r.stage_ms).map(([k, v]) => `${k} ${(v / 1000).toFixed(1)}s`).join(" · ")}
+          />
+        )}
       </section>
 
       <section className="card">
         <h2>Spoken recap</h2>
         {r.recap_audio ? (
           <audio controls src={`data:audio/mpeg;base64,${r.recap_audio}`} />
+        ) : r.createdAt ? (
+          <p className="muted">Saved study guides keep the recap text, not the audio.</p>
         ) : (
           <p className="muted">Audio unavailable{r.recap_error ? `: ${r.recap_error}` : "."}</p>
         )}
@@ -302,7 +448,7 @@ function Results({ r, onJump }) {
         <h2>Transcript</h2>
         <p className="transcript">{r.transcript}</p>
       </section>
-    </>
+    </div>
   );
 }
 

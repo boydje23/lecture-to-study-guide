@@ -12,6 +12,9 @@ export default defineConfig({
       "/transcribe": api,
       "/analyze": api,
       "/health": api,
+      "/history": api,
+      "/me": api,
+      "/telemetry-summary": api,
     },
   },
 });

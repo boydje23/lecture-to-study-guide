@@ -107,3 +107,102 @@ def test_process_too_short_returns_422(client, monkeypatch):
     r = client.post("/process", data={"audio": (io.BytesIO(b"x"), "a.wav")},
                     content_type="multipart/form-data")
     assert r.status_code == 422
+
+
+# ---------- Track 1: sign-in and per-user history ----------
+
+ALICE = {"X-MS-CLIENT-PRINCIPAL-ID": "alice-oid", "X-MS-CLIENT-PRINCIPAL-NAME": "alice@example.edu"}
+BOB = {"X-MS-CLIENT-PRINCIPAL-ID": "bob-oid", "X-MS-CLIENT-PRINCIPAL-NAME": "bob@example.edu"}
+
+
+@pytest.fixture
+def history(monkeypatch):
+    """A fresh in-memory store, with App Service built-in auth switched on."""
+    store = app_module.MemoryHistory()
+    monkeypatch.setattr(app_module, "HISTORY", store)
+    monkeypatch.setenv("WEBSITE_AUTH_ENABLED", "True")
+    return store
+
+
+@pytest.fixture
+def fake_pipeline(monkeypatch):
+    monkeypatch.setattr(app_module, "run_stt", lambda f: {
+        "transcript": "word " * 60, "language": "en-US",
+        "duration_seconds": 30.0, "confidence": 0.9, "words": WORDS})
+    monkeypatch.setattr(app_module, "call_language", fake_language)
+    monkeypatch.setattr(app_module, "synthesize", lambda ssml, voice: "QUJD")
+
+
+def run_process(client, headers, title="Week 3"):
+    return client.post("/process", headers=headers,
+                       data={"audio": (io.BytesIO(b"x"), "lecture.wav"), "title": title},
+                       content_type="multipart/form-data")
+
+
+def test_process_saves_to_signed_in_users_history(client, history, fake_pipeline):
+    r = run_process(client, ALICE)
+    assert r.status_code == 200
+    item_id = r.get_json()["history_id"]
+    assert item_id and "history" in r.get_json()["stage_ms"]
+
+    items = client.get("/history", headers=ALICE).get_json()["items"]
+    assert [i["id"] for i in items] == [item_id]
+    assert items[0]["title"] == "Week 3" and items[0]["glossaryCount"] == 3
+
+    full = client.get(f"/history/{item_id}", headers=ALICE).get_json()
+    assert full["glossary"] and full["transcript"]
+    assert "userId" not in full and "recap_audio" not in full
+
+
+def test_other_users_items_are_hidden_and_return_404(client, history, fake_pipeline):
+    item_id = run_process(client, ALICE).get_json()["history_id"]
+    assert client.get("/history", headers=BOB).get_json()["items"] == []
+    assert client.get(f"/history/{item_id}", headers=BOB).status_code == 404
+    assert client.delete(f"/history/{item_id}", headers=BOB).status_code == 404
+    assert client.get(f"/history/{item_id}", headers=ALICE).status_code == 200  # still there
+
+
+def test_delete_own_item(client, history, fake_pipeline):
+    item_id = run_process(client, ALICE).get_json()["history_id"]
+    assert client.delete(f"/history/{item_id}", headers=ALICE).status_code == 204
+    assert client.get(f"/history/{item_id}", headers=ALICE).status_code == 404
+    assert client.delete(f"/history/{item_id}", headers=ALICE).status_code == 404
+
+
+def test_history_requires_sign_in(client, history):
+    assert client.get("/history").status_code == 401
+    me = client.get("/me").get_json()
+    assert me["signed_in"] is False and me["login_url"].startswith("/.auth/login/")
+
+
+def test_no_login_link_without_built_in_auth(client):
+    # On localhost /.auth/login does not exist, so the UI must not link to it
+    assert client.get("/me").get_json()["login_url"] is None
+
+
+def test_principal_header_ignored_when_auth_is_off(client, monkeypatch):
+    # Without built-in auth nothing strips this header, so a browser could forge it
+    monkeypatch.delenv("WEBSITE_AUTH_ENABLED", raising=False)
+    assert client.get("/history", headers=ALICE).status_code == 401
+
+
+def test_dev_user_on_localhost_only(client, monkeypatch):
+    monkeypatch.setenv("DEV_USER_ID", "dev-student")
+    assert client.get("/me").get_json()["user_id"] == "dev-student"
+    monkeypatch.setenv("WEBSITE_SITE_NAME", "lecture-study-guide-jboyd")  # running on App Service
+    assert client.get("/me").get_json()["signed_in"] is False
+
+
+def test_save_failure_still_returns_study_guide(client, history, fake_pipeline, monkeypatch):
+    def broken_save(item):
+        raise app_module.HistoryError("Cosmos DB save failed: 503")
+    monkeypatch.setattr(history, "save", broken_save)
+    body = run_process(client, ALICE).get_json()
+    assert body["history_id"] is None and "503" in body["history_error"]
+    assert body["glossary"]
+
+
+def test_process_without_user_skips_history(client, history, fake_pipeline):
+    body = run_process(client, {}).get_json()
+    assert body["history_id"] is None and body["history_error"] is None
+    assert history.items == {}

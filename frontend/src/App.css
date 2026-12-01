@@ -82,3 +82,14 @@ th { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spa
 .quiz li.correct { color: #1a7f37; font-weight: 600; }
 
 .transcript { line-height: 1.6; white-space: pre-wrap; margin: 0; }
+
+/* Track 1: signed-in user and history */
+.topbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+.user { display: flex; gap: 8px; align-items: center; font-size: 14px; }
+.history { list-style: none; margin: 0; padding: 0; }
+.history li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding: 8px 6px; border-bottom: 1px solid var(--border); }
+.history li.open { background: #eef2ff; border-radius: 6px; }
+.history-open { text-align: left; }
+.history-meta { font-size: 13px; flex: 1; }
+.danger-link { color: var(--danger); }
+.history-error { color: var(--danger); margin: 0 0 8px; }
