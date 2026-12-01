@@ -271,3 +271,35 @@ def test_long_transcript_is_truncated_for_the_model(monkeypatch):
                         lambda s, u, schema: (seen.update(user=u) or FAKE_NOTES, USAGE))
     app_module.generate_study_info("word " * 20_000, [])
     assert len(seen["user"]) < app_module.MAX_STUDY_INPUT_CHARS + 200
+
+
+def test_glossary_gets_definitions_and_generic_terms_are_removed(client, fake_pipeline,
+                                                                 foundry_on, monkeypatch):
+    reviewed = {**FAKE_NOTES, "glossary": [
+        {"term": "Classical Conditioning", "generic": False,  # case differs from Language
+         "definition": "Learning in which a neutral stimulus comes to trigger a response."},
+        {"term": "conditioned stimulus", "generic": False, "definition": " "},
+        {"term": "extinction", "generic": True, "definition": ""},
+        {"term": "made-up term", "generic": False, "definition": "Not in the candidates."},
+    ]}
+    monkeypatch.setattr(app_module, "call_foundry", lambda s, u, schema: (reviewed, USAGE))
+    body = client.post("/process", data={"audio": (io.BytesIO(b"x"), "lecture.wav")},
+                       content_type="multipart/form-data").get_json()
+    terms = {g["term"]: g["definition"] for g in body["glossary"]}
+    assert terms == {
+        "classical conditioning": "Learning in which a neutral stimulus comes to trigger a response.",
+        "conditioned stimulus": None,  # blank definition becomes None
+    }
+    assert body["generic_terms_removed"] == ["extinction"]
+    # domain metric counts only the kept terms: 2 terms / 0.5 min
+    assert body["key_terms_per_minute"] == 4.0
+
+
+def test_model_failure_keeps_unfiltered_glossary(client, fake_pipeline, foundry_on, monkeypatch):
+    def broken(system, user, schema):
+        raise app_module.StudyInfoError("timeout")
+
+    monkeypatch.setattr(app_module, "call_foundry", broken)
+    body = client.post("/process", data={"audio": (io.BytesIO(b"x"), "lecture.wav")},
+                       content_type="multipart/form-data").get_json()
+    assert len(body["glossary"]) == 3 and body["key_terms_per_minute"] == 6.0

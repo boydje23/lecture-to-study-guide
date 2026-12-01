@@ -400,6 +400,9 @@ function Results({ r, onJump }) {
         ) : (
           <p className="muted">No key terms found.</p>
         )}
+        {r.generic_terms_removed?.length > 0 && (
+          <p className="muted">Left out as too general: {r.generic_terms_removed.join(", ")}</p>
+        )}
       </section>
 
       <section className="card">
