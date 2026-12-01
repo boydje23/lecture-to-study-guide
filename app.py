@@ -11,6 +11,7 @@ import base64
 import contextvars
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -64,6 +65,8 @@ FOUNDRY_TIMEOUT_S = 60
 MAX_STUDY_INPUT_CHARS = 24_000  # ~6,000 tokens, about 25 minutes of lecture
 MAX_NOTE_SECTIONS = 6
 MAX_NOTE_POINTS = 5
+QUIZ_QUESTIONS = 3
+QUIZ_CHOICES = 4
 
 # The built React app (frontend/dist) is served from the same origin as the API,
 # so one App Service URL hosts both and the browser needs no CORS.
@@ -468,14 +471,32 @@ order. Mark a term generic when it is not subject vocabulary a student would stu
 words, filler or classroom phrases ("today", "the next slide", "a lot of things", "example").
 For each term that is not generic, write a definition of one sentence (at most 30 words)
 as the lecture uses the term; if the lecture does not explain it, give the standard meaning
-in the subject. For generic terms, leave the definition empty."""
+in the subject. For generic terms, leave the definition empty.
+
+Quiz: exactly 3 multiple-choice questions that check understanding of the most important ideas,
+not trivia such as names or dates. Each has exactly 4 choices: one correct answer from the
+lecture and 3 plausible wrong answers on the same topic. No "all of the above" or "none of the
+above". Put the correct answer first in choices; the app shuffles them. The explanation is one
+sentence saying why the correct answer is right, based on the lecture."""
 
 
 def study_info_schema():
     """JSON schema the model must follow (strict structured output)."""
     return {
-        "type": "object", "additionalProperties": False, "required": ["notes", "glossary"],
+        "type": "object", "additionalProperties": False, "required": ["notes", "glossary", "quiz"],
         "properties": {
+            "quiz": {
+                "type": "array",
+                "items": {
+                    "type": "object", "additionalProperties": False,
+                    "required": ["question", "choices", "explanation"],
+                    "properties": {
+                        "question": {"type": "string"},
+                        "choices": {"type": "array", "items": {"type": "string"}},
+                        "explanation": {"type": "string"},
+                    },
+                },
+            },
             "glossary": {
                 "type": "array",
                 "items": {
@@ -566,8 +587,28 @@ def merge_glossary(candidates, reviewed):
     return glossary, removed
 
 
+def clean_quiz(raw, rng=random):
+    """Keep well-formed questions (4 distinct, non-empty choices; the model puts the
+    correct one first), shuffle the choices and record where the answer landed."""
+    quiz = []
+    for q in raw:
+        question = q.get("question", "").strip()
+        choices = [c.strip() for c in q.get("choices", [])]
+        if (not question or len(choices) != QUIZ_CHOICES or not all(choices)
+                or len({c.lower() for c in choices}) != QUIZ_CHOICES):
+            continue
+        correct = choices[0]
+        rng.shuffle(choices)
+        quiz.append({"question": question, "choices": choices,
+                     "answer_index": choices.index(correct),
+                     "explanation": q.get("explanation", "").strip() or None})
+        if len(quiz) == QUIZ_QUESTIONS:
+            break
+    return quiz
+
+
 def generate_study_info(transcript, glossary):
-    """Returns ({"notes", "glossary", "removed_terms"}, usage). Raises StudyInfoError."""
+    """Returns ({"notes", "glossary", "removed_terms", "quiz"}, usage). Raises StudyInfoError."""
     text = transcript[:MAX_STUDY_INPUT_CHARS]
     terms = "\n".join(f"- {g['term']}" for g in glossary) or "(none found)"
     user = (f"Candidate glossary terms found by Azure AI Language:\n{terms}\n\n"
@@ -577,7 +618,8 @@ def generate_study_info(transcript, glossary):
     if not notes:
         raise StudyInfoError("Model returned no notes.")
     merged, removed = merge_glossary(glossary, data.get("glossary", []))
-    return {"notes": notes, "glossary": merged, "removed_terms": removed}, usage
+    quiz = clean_quiz(data.get("quiz", []))
+    return {"notes": notes, "glossary": merged, "removed_terms": removed, "quiz": quiz}, usage
 
 
 # ---------------------------------------------------------------- Part D
@@ -735,7 +777,7 @@ def process():
                     info, usage = generate_study_info(stt["transcript"],
                                                       lang["glossary_candidates"])
                     notes, glossary = info["notes"], info["glossary"][:MAX_GLOSSARY_TERMS]
-                    removed_terms = info["removed_terms"]
+                    removed_terms, quiz = info["removed_terms"], info["quiz"]
                     study_info_status = "ok"
                     span.set_attribute("study_info.generic_terms_removed",
                                        len(info["removed_terms"]))
@@ -752,6 +794,7 @@ def process():
                 timings["study_info"] = round((time.perf_counter() - t0) * 1000)
                 span.set_attribute("study_info.status", study_info_status)
                 span.set_attribute("study_info.note_sections", len(notes))
+                span.set_attribute("study_info.quiz_questions", len(quiz))
                 span.set_attribute("duration_ms", timings["study_info"])
                 M["stage_study_info_ms"].record(timings["study_info"],
                                                 {"status": study_info_status})

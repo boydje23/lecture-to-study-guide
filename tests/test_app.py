@@ -1,4 +1,5 @@
 import io
+import random
 
 import pytest
 
@@ -303,3 +304,41 @@ def test_model_failure_keeps_unfiltered_glossary(client, fake_pipeline, foundry_
     body = client.post("/process", data={"audio": (io.BytesIO(b"x"), "lecture.wav")},
                        content_type="multipart/form-data").get_json()
     assert len(body["glossary"]) == 3 and body["key_terms_per_minute"] == 6.0
+
+
+def test_clean_quiz_shuffles_and_tracks_answer():
+    raw = [
+        {"question": "What weakens a conditioned response?",
+         "choices": ["Extinction", "Generalization", "Acquisition", "Discrimination"],
+         "explanation": "Presenting the bell without food weakens the response."},
+        {"question": "Too few choices?", "choices": ["a", "b", "c"], "explanation": ""},
+        {"question": "Duplicate choices?", "choices": ["a", "A", "b", "c"], "explanation": ""},
+        {"question": " ", "choices": ["a", "b", "c", "d"], "explanation": ""},
+    ]
+    for seed in range(5):  # wherever the shuffle puts it, answer_index follows it
+        quiz = app_module.clean_quiz(raw, random.Random(seed))
+        assert len(quiz) == 1
+        q = quiz[0]
+        assert q["choices"][q["answer_index"]] == "Extinction"
+        assert sorted(q["choices"]) == sorted(raw[0]["choices"])
+
+
+def test_clean_quiz_keeps_at_most_three():
+    q = {"question": "Q?", "choices": ["a", "b", "c", "d"], "explanation": "x"}
+    assert len(app_module.clean_quiz([q] * 5)) == app_module.QUIZ_QUESTIONS
+
+
+def test_process_returns_quiz_and_reads_it_in_the_recap(client, fake_pipeline,
+                                                         foundry_on, monkeypatch):
+    quiz = [{"question": f"Question number {i}?", "explanation": "Because.",
+             "choices": [f"right {i}", f"wrong a{i}", f"wrong b{i}", f"wrong c{i}"]}
+            for i in range(3)]
+    monkeypatch.setattr(app_module, "call_foundry",
+                        lambda s, u, schema: ({**FAKE_NOTES, "quiz": quiz}, USAGE))
+    body = client.post("/process", data={"audio": (io.BytesIO(b"x"), "lecture.wav")},
+                       content_type="multipart/form-data").get_json()
+    assert len(body["quiz"]) == 3
+    for i, q in enumerate(body["quiz"]):
+        assert q["choices"][q["answer_index"]] == f"right {i}"
+    assert "Question number 0?" in body["recap_text"]
+    assert "Answer: right 0." in body["recap_text"]

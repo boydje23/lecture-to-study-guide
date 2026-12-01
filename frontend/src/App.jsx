@@ -311,6 +311,7 @@ function HistoryPanel({ items, error, openId, onOpen, onDelete }) {
 
 function Results({ r, onJump }) {
   const [revealed, setRevealed] = useState({});
+  useEffect(() => setRevealed({}), [r]);  // a new result starts with every answer hidden
   const seg = r.segment;
 
   return (
@@ -419,10 +420,17 @@ function Results({ r, onJump }) {
               <button className="link" onClick={() => setRevealed({ ...revealed, [i]: !revealed[i] })}>
                 {revealed[i] ? "Hide answer" : "Show answer"}
               </button>
+              {revealed[i] && q.explanation && <p className="muted">{q.explanation}</p>}
             </div>
           ))
         ) : (
-          <p className="muted">Quiz questions arrive with the study-information step.</p>
+          <p className="muted">
+            {r.study_info_status === "error"
+              ? `The quiz could not be generated: ${r.study_info_error}`
+              : r.study_info_status === "not_configured"
+                ? "The quiz is off: the Foundry model is not configured (FOUNDRY_ENDPOINT)."
+                : "No quiz for this study guide."}
+          </p>
         )}
       </section>
 
