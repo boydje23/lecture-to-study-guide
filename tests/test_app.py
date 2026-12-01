@@ -206,3 +206,68 @@ def test_process_without_user_skips_history(client, history, fake_pipeline):
     body = run_process(client, {}).get_json()
     assert body["history_id"] is None and body["history_error"] is None
     assert history.items == {}
+
+
+# ---------- Study information from a Foundry model (faked) ----------
+
+FAKE_NOTES = {"notes": [
+    {"heading": "Classical conditioning", "points": ["A neutral stimulus is paired with food.", " "]},
+    {"heading": "Extinction", "points": ["The response fades without the pairing."]},
+    {"heading": "Empty section", "points": []},
+]}
+USAGE = {"prompt_tokens": 900, "completion_tokens": 300}
+
+
+@pytest.fixture
+def foundry_on(monkeypatch):
+    monkeypatch.setattr(app_module, "FOUNDRY_ENDPOINT", "https://example.cognitiveservices.azure.com")
+    monkeypatch.setattr(app_module, "FOUNDRY_KEY", "test-key")
+
+
+def test_process_returns_notes(client, fake_pipeline, foundry_on, monkeypatch):
+    seen = {}
+
+    def fake_call(system, user, schema):
+        seen["user"] = user
+        return FAKE_NOTES, USAGE
+
+    monkeypatch.setattr(app_module, "call_foundry", fake_call)
+    body = client.post("/process", data={"audio": (io.BytesIO(b"x"), "lecture.wav")},
+                       content_type="multipart/form-data").get_json()
+    assert body["study_info_status"] == "ok"
+    # blank points and empty sections are dropped
+    assert body["notes"] == [
+        {"heading": "Classical conditioning", "points": ["A neutral stimulus is paired with food."]},
+        {"heading": "Extinction", "points": ["The response fades without the pairing."]},
+    ]
+    assert "classical conditioning" in seen["user"]  # glossary terms go to the model
+    assert "study_info" in body["stage_ms"]
+
+
+def test_study_info_failure_still_returns_glossary(client, fake_pipeline, foundry_on, monkeypatch):
+    def broken(system, user, schema):
+        raise app_module.StudyInfoError("Foundry returned 429: rate limited")
+
+    monkeypatch.setattr(app_module, "call_foundry", broken)
+    r = client.post("/process", data={"audio": (io.BytesIO(b"x"), "lecture.wav")},
+                    content_type="multipart/form-data")
+    body = r.get_json()
+    assert r.status_code == 200
+    assert body["study_info_status"] == "error"
+    assert "429" in body["study_info_error"]
+    assert body["notes"] == [] and body["glossary"]
+
+
+def test_study_info_skipped_when_not_configured(client, fake_pipeline):
+    body = client.post("/process", data={"audio": (io.BytesIO(b"x"), "lecture.wav")},
+                       content_type="multipart/form-data").get_json()
+    assert body["study_info_status"] == "not_configured"
+    assert "study_info" not in body["stage_ms"]
+
+
+def test_long_transcript_is_truncated_for_the_model(monkeypatch):
+    seen = {}
+    monkeypatch.setattr(app_module, "call_foundry",
+                        lambda s, u, schema: (seen.update(user=u) or FAKE_NOTES, USAGE))
+    app_module.generate_study_info("word " * 20_000, [])
+    assert len(seen["user"]) < app_module.MAX_STUDY_INPUT_CHARS + 200

@@ -363,7 +363,13 @@ function Results({ r, onJump }) {
             </div>
           ))
         ) : (
-          <p className="muted">Structured notes arrive with the study-information step.</p>
+          <p className="muted">
+            {r.study_info_status === "error"
+              ? `Notes could not be generated: ${r.study_info_error}`
+              : r.study_info_status === "not_configured"
+                ? "Notes are off: the Foundry model is not configured (FOUNDRY_ENDPOINT)."
+                : "No notes for this study guide."}
+          </p>
         )}
       </section>
 

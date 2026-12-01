@@ -10,6 +10,7 @@ os.environ.setdefault("AZURE_LANGUAGE_ENDPOINT", "https://example.cognitiveservi
 os.environ["APPLICATIONINSIGHTS_CONNECTION_STRING"] = ""  # empty = telemetry off; load_dotenv will not override it
 os.environ["COSMOS_ENDPOINT"] = ""  # empty = in-memory history, never the real Cosmos DB
 os.environ["DEV_USER_ID"] = ""      # tests choose the user themselves
+os.environ["FOUNDRY_ENDPOINT"] = ""  # empty = study-info stage off unless a test turns it on
 for var in ("WEBSITE_AUTH_ENABLED", "WEBSITE_SITE_NAME"):
     os.environ.pop(var, None)
 
